@@ -1639,6 +1639,7 @@ decl_private_sym(int sptr)
     ALLOCP(new, ALLOCG(sptr));
     POINTERP(new, POINTERG(sptr));
     ALLOCATTRP(new, ALLOCATTRG(sptr));
+    CONTIGATTRP(new, CONTIGATTRG(sptr));
     SCP(new, SC_BASED);
     set_descriptor_sc(SC_PRIVATE);
     get_static_descriptor(new);
