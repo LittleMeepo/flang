@@ -40,6 +40,7 @@
 #include "symfun.h"
 
 #define SINGLE_COMPLEX_OP XBIT(70, 0x40000000)
+#define XBIT_CONTIG_MEMBER_RAW_BASE XBIT(183, 0x1000000)
 
 #ifdef __cplusplus
 /* clang-format off */
@@ -1719,6 +1720,174 @@ is_known_contiguous_ref(SPTR sptr, SPTR sdsc)
   return false;
 }
 
+static bool
+is_deferred_char_element(DTYPE eldt)
+{
+  return eldt == DT_DEFERCHAR || eldt == DT_DEFERNCHAR;
+}
+
+static bool
+is_contiguous_pointer_component_owner(SPTR sptr, SPTR sdsc)
+{
+  if (sptr <= NOSYM || STYPEG(sptr) != ST_MEMBER || !POINTERG(sptr) ||
+      !CONTIGATTRG(sptr) || ALLOCATTRG(sptr) || CLASSG(sptr))
+    return false;
+
+  return SDSCG(sptr) == sdsc;
+}
+
+static bool
+is_contiguous_pointer_component_data_member(SPTR sptr, SPTR sdsc)
+{
+  SPTR offset;
+
+  if (sptr <= NOSYM || STYPEG(sptr) != ST_MEMBER || !DTYPEG(sptr) ||
+      DTY(DTYPEG(sptr)) != TY_PTR || !CONTIGATTRG(sptr) ||
+      ALLOCATTRG(sptr) || CLASSG(sptr))
+    return false;
+
+  /* Pointer components are imported as the structural chain $p -> $o -> $sd.
+   * Validate both reverse MIDNUM links so an unrelated contiguous hidden
+   * member cannot be paired with this descriptor.
+   */
+  offset = (SPTR)SYMLKG(sptr);
+  if (offset <= NOSYM || STYPEG(offset) != ST_MEMBER ||
+      MIDNUMG(offset) != sptr)
+    return false;
+
+  return SYMLKG(offset) == sdsc && MIDNUMG(sdsc) == offset;
+}
+
+static SPTR
+contiguous_pointer_component_symbol(SPTR arraysym, SPTR sdsc)
+{
+  if (is_contiguous_pointer_component_owner(arraysym, sdsc))
+    return arraysym;
+
+#ifdef REVMIDLNKG
+  if (arraysym > NOSYM) {
+    SPTR owner = (SPTR)REVMIDLNKG(arraysym);
+    if (is_contiguous_pointer_component_owner(owner, sdsc))
+      return owner;
+  }
+#endif
+
+  if (is_contiguous_pointer_component_data_member(arraysym, sdsc))
+    return arraysym;
+
+  return SPTR_NULL;
+}
+
+static bool
+is_known_contig_member_pointer_ref(SPTR arraysym, SPTR sdsc, ADSC *adp,
+                                   DTYPE eldt)
+{
+  SPTR component;
+
+  if (sdsc <= NOSYM || STYPEG(sdsc) != ST_MEMBER || CLASSG(sdsc))
+    return false;
+
+  if (!adp || AD_SDSC(adp) != sdsc)
+    return false;
+
+  if (is_deferred_char_element(eldt))
+    return false;
+
+  component = contiguous_pointer_component_symbol(arraysym, sdsc);
+  if (component <= NOSYM)
+    return false;
+
+  return is_known_contiguous_ref(component, sdsc);
+}
+
+#if DEBUG
+#define DBG_CONTIG_MEMBER_PTR 0x8000
+
+static void
+trace_contig_member_raw_base_canonicalization(SPTR arraysym, SPTR sdsc,
+                                              int first_offset,
+                                              int raw_base_offset)
+{
+  FILE *dbgfil;
+  SPTR component;
+
+  if (!DBGBIT(49, DBG_CONTIG_MEMBER_PTR))
+    return;
+
+  component = contiguous_pointer_component_symbol(arraysym, sdsc);
+  dbgfil = gbl.dbgfil ? gbl.dbgfil : stderr;
+  fprintf(dbgfil,
+          "contig-member-raw-base canonicalized: "
+          "component=%d:%s sdsc=%d:%s first_offset=%d raw_base_offset=%d "
+          "zbase=%d\n",
+          (int)component,
+          component > NOSYM ? SYMNAME(component) : "<none>", (int)sdsc,
+          sdsc > NOSYM ? SYMNAME(sdsc) : "<none>", first_offset,
+          raw_base_offset, subscr.zbase);
+}
+#endif
+
+static bool
+use_contig_member_raw_base_canonicalization(SPTR arraysym, SPTR sdsc,
+                                            ADSC *adp, DTYPE eldt,
+                                            bool known_contig)
+{
+  return XBIT_CONTIG_MEMBER_RAW_BASE && known_contig &&
+         is_known_contig_member_pointer_ref(arraysym, sdsc, adp, eldt);
+}
+
+static bool
+is_kr_index_ili(int ili)
+{
+  return ili && IL_RES(ILI_OPC(ili)) == ILIA_KR;
+}
+
+static int
+add_index_expr(int lhs, int rhs, bool use_kr)
+{
+  if (use_kr || is_kr_index_ili(lhs) || is_kr_index_ili(rhs))
+    return ad2ili(IL_KADD, ikmove(lhs), ikmove(rhs));
+  return ad2ili(IL_IADD, lhs, rhs);
+}
+
+static void
+canonicalize_contig_member_raw_base(SPTR arraysym, SPTR sdsc, int first_offset,
+                                    int raw_base_offset, int any_kr,
+                                    bool bigobj)
+{
+  bool use_kr;
+  int adjusted_outer;
+  int scaled_outer;
+
+  use_kr = bigobj || any_kr || is_kr_index_ili(first_offset) ||
+           is_kr_index_ili(raw_base_offset) ||
+           is_kr_index_ili(subscr.zbase) || is_kr_index_ili(subscr.elmscz);
+
+  if (use_kr) {
+    adjusted_outer =
+        ad2ili(IL_KSUB, ikmove(raw_base_offset), ikmove(subscr.zbase));
+    scaled_outer = ad2ili(IL_KMUL, adjusted_outer, ikmove(subscr.elmscz));
+    scaled_outer = ad1ili(IL_KAMV, scaled_outer);
+    subscr.offset = ikmove(first_offset);
+    subscr.zbase = ad_kconi(0);
+  } else {
+    adjusted_outer =
+        ad2ili(IL_ISUB, raw_base_offset, kimove(subscr.zbase));
+    scaled_outer = ad2ili(IL_IMUL, adjusted_outer, subscr.elmscz);
+    scaled_outer = ad1ili(IL_IAMV, scaled_outer);
+    subscr.offset = first_offset;
+    subscr.zbase = ad_icon(0);
+  }
+  subscr.base = ad1ili(
+      IL_CSEAR,
+      ad3ili(IL_AADD, subscr.base, scaled_outer, subscr.scale));
+
+#if DEBUG
+  trace_contig_member_raw_base_canonicalization(
+      arraysym, sdsc, first_offset, raw_base_offset);
+#endif
+}
+
 /*
  * compute subscript expressions using descriptors
  * only for PGF90
@@ -1747,6 +1916,10 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
   int zoffset;
   int oldnme;
   bool known_contig;
+  bool raw_base_canonical;
+  int raw_base_offset = 0;
+  int raw_base_offset_lbase = 0;
+  int raw_base_first_offset = 0;
 
   dtype = ILM_DTyOPND(ilmp, 3);
   adp = AD_DPTR(dtype);
@@ -1942,6 +2115,8 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
   if (arraysym <= NOSYM)
     arraysym = (SPTR)basesym;
   known_contig = is_known_contiguous_ref(arraysym, sdsc);
+  raw_base_canonical = use_contig_member_raw_base_canonicalization(
+      arraysym, sdsc, adp, subscr.eldt, known_contig);
 
   /* compute the static descriptor linearized version of this
    * array reference.
@@ -1999,6 +2174,10 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
       ili1 = ILI_OPND(sub_1, 1);
     }
   }
+  if (raw_base_canonical && fi == 1) {
+    raw_base_first_offset = ili1;
+    raw_base_offset = offset;
+  }
   for (i = fi; i < subscr.nsubs; ++i) {
     /* let DIM_x(i) be DESC_HDR_LEN + i*DESC_DIM_LEN + DESC_DIM_x
      *  subscript term = subscr.sub[i] * sd[DIM_LMULT(i)]
@@ -2007,9 +2186,16 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
      *  (subscr.sub[i] * sd[DIM_SSTRIDE(i)] + sd[DIM_SOFFSET(i)]) *
      * sd[DIM_LMULT(i)]
      */
-    ili1 = add_ptr_subscript(i, subscr.sub[i], ili1, base, basesym, basenm, adp,
-                             ptrexpand, any_kr, known_contig);
+    if (raw_base_canonical && fi == 1)
+      raw_base_offset =
+          add_ptr_subscript(i, subscr.sub[i], raw_base_offset, base, basesym,
+                            basenm, adp, ptrexpand, any_kr, known_contig);
+    else
+      ili1 = add_ptr_subscript(i, subscr.sub[i], ili1, base, basesym, basenm,
+                               adp, ptrexpand, any_kr, known_contig);
   }
+  if (raw_base_canonical && fi == 1)
+    ili1 = add_index_expr(raw_base_first_offset, raw_base_offset, any_kr);
   /* offset is in ili1 */
   if (XBIT(57, 0x10000) && basesym &&
       ((SCG(basesym) == SC_DUMMY && !POINTERG(basesym) &&
@@ -2047,11 +2233,17 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
      * located at $sd(DESC_HDR_LBASE).
      */
     ili3 = get_sdsc_element(sdsc, DESC_HDR_LBASE, base, basenm);
-    if (!any_kr)
+    if (!any_kr) {
       subscr.offset = ad2ili(IL_IADD, ili1, ili3);
-    else {
+      if (raw_base_canonical && fi == 1)
+        raw_base_offset_lbase =
+            add_index_expr(raw_base_offset, ili3, any_kr || bigobj);
+    } else {
       ili3 = ikmove(ili3);
       subscr.offset = ad2ili(IL_KADD, ili1, ili3);
+      if (raw_base_canonical && fi == 1)
+        raw_base_offset_lbase =
+            add_index_expr(raw_base_offset, ili3, any_kr || bigobj);
     }
   }
   if (!SDSCS1G(sdsc) && !known_contig && !XBIT(28, 0x20)) {
@@ -2141,6 +2333,9 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
     }
     subscr.base = ad3ili(IL_AADD, subscr.base, ili2, 0);
   }
+  if (raw_base_canonical && raw_base_offset_lbase)
+    canonicalize_contig_member_raw_base(arraysym, sdsc, raw_base_first_offset,
+                                        raw_base_offset_lbase, any_kr, bigobj);
 }
 
 static int
