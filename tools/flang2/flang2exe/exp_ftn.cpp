@@ -61,7 +61,8 @@ static void store_aret(int);
 
 static void create_array_subscr(int nmex, SPTR sym, DTYPE dtype, int nsubs,
                                 int *subs, int ilix);
-static int add_ptr_subscript(int, int, int, int, int, int, ADSC *, int, int);
+static int add_ptr_subscript(int, int, int, int, int, int, ADSC *, int, int,
+                             bool);
 
 /* ----- */
 
@@ -1668,6 +1669,52 @@ compute_nme(SPTR sptr, int constant, int basenm)
   return nme;
 }
 
+static SPTR
+array_sym_from_nme(int nme)
+{
+  while (nme > 0 && (unsigned)nme < nmeb.stg_avail) {
+    NT_KIND kind = nmeb.stg_base[nme].type;
+
+    if (kind == NT_VAR || kind == NT_MEM)
+      return nmeb.stg_base[nme].sym;
+    nme = nmeb.stg_base[nme].nm;
+  }
+
+  return SPTR_NULL;
+}
+
+static bool
+is_known_contiguous_symbol(SPTR sptr)
+{
+  if (sptr <= NOSYM)
+    return false;
+
+  /* An ALLOCATABLE object is always contiguous. Use ALLOCATTR (the declared
+   * ALLOCATABLE attribute, propagated from the front end) rather than the
+   * ALLOC flag, which is not imported into flang2 and would never be set here.
+   */
+  if (ALLOCATTRG(sptr) || CONTIGATTRG(sptr))
+    return true;
+
+  sptr = (SPTR)REVMIDLNKG(sptr);
+  if (sptr > NOSYM && (ALLOCATTRG(sptr) || CONTIGATTRG(sptr)))
+    return true;
+
+  return false;
+}
+
+static bool
+is_known_contiguous_ref(SPTR sptr, SPTR sdsc)
+{
+  if (is_known_contiguous_symbol(sptr))
+    return true;
+
+  if (sdsc > NOSYM && SDSCCONTIGG(sdsc))
+    return true;
+
+  return false;
+}
+
 /*
  * compute subscript expressions using descriptors
  * only for PGF90
@@ -1681,6 +1728,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
   int ili1, ili2, ili3;
   int base = 0;
   int basenm = 0, basesym;
+  SPTR arraysym;
   DTYPE dtype;  /* array data type */
   ADSC *adp;  /* array descriptor */
   int arrilm; /* ilm for array */
@@ -1694,6 +1742,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
   ISZ_T coffset;
   int zoffset;
   int oldnme;
+  bool known_contig;
 
   dtype = ILM_DTyOPND(ilmp, 3);
   adp = AD_DPTR(dtype);
@@ -1823,6 +1872,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
         PARREFG(tmpsym) && !is_llvm_local_private(tmpsym))
       oldnme = tmpnme;
   }
+  arraysym = array_sym_from_nme(oldnme);
   if (oldnme && NME_TYPE(oldnme) == NT_VAR) {
     basesym = NME_SYM(oldnme);
     /*
@@ -1846,6 +1896,8 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
       /* get corresponding symbol */
       basesym = ILM_OPND(basep, 2);
     }
+    if (arraysym <= NOSYM)
+      arraysym = (SPTR)basesym;
     if (basesym && XBIT(58, 0x8000000) && POINTERG(basesym))
       ptrexpand = 1;
   }
@@ -1883,6 +1935,9 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
     base = ILI_OF(base);
     assert(base, "compute_sdsc_subscr: base is NULL", base, ERR_Severe);
   }
+  if (arraysym <= NOSYM)
+    arraysym = (SPTR)basesym;
+  known_contig = is_known_contiguous_ref(arraysym, sdsc);
 
   /* compute the static descriptor linearized version of this
    * array reference.
@@ -1892,7 +1947,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
     offset = ad_icon(0);
   else
     offset = ad1ili(IL_KCON, stb.k0);
-  if (!SDSCS1G(sdsc) && !CONTIGATTRG(basesym)) {
+  if (!SDSCS1G(sdsc) && !known_contig) {
     ili1 = offset;
   } else {
     ili1 = subscr.sub[0];
@@ -1949,7 +2004,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
      * sd[DIM_LMULT(i)]
      */
     ili1 = add_ptr_subscript(i, subscr.sub[i], ili1, base, basesym, basenm, adp,
-                             ptrexpand, any_kr);
+                             ptrexpand, any_kr, known_contig);
   }
   /* offset is in ili1 */
   if (XBIT(57, 0x10000) && basesym &&
@@ -1995,7 +2050,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
       subscr.offset = ad2ili(IL_KADD, ili1, ili3);
     }
   }
-  if (!SDSCS1G(sdsc) && !CONTIGATTRG(basesym) && !XBIT(28, 0x20)) {
+  if (!SDSCS1G(sdsc) && !known_contig && !XBIT(28, 0x20)) {
 /*
  * A pointer array may not be contiguous, so using the 'element'
  * size as the final multiplier is insufficient.
@@ -2086,7 +2141,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
 
 static int
 add_ptr_subscript(int i, int sub, int ili1, int base, int basesym, int basenm,
-                  ADSC *adp, int ptrexpand, int any_kr)
+                  ADSC *adp, int ptrexpand, int any_kr, bool known_contig)
 {
   int ili2, ili3, ili4, ili5;
   int val;
@@ -2112,7 +2167,7 @@ add_ptr_subscript(int i, int sub, int ili1, int base, int basesym, int basenm,
       ili3 = ad3ili(IL_LD, ili3, nme, MSZ_WORD);
     /* ### probably need to check this for ptrexpand, for inlined routines */
   } else {
-    if (ptrexpand) {
+    if (ptrexpand && !known_contig) {
       if (!XBIT(58, 0x40000000)) {
         /* with section stride/offset */
         val = DESC_HDR_LEN + i * DESC_DIM_LEN + DESC_DIM_SSTRIDE;
@@ -2285,11 +2340,13 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
   int ili1, ili2, ili3, ili4, ili5;
   int base = 0;
   int basenm = 0, basesym;
+  SPTR arraysym;
   ADSC *adp; /* array descriptor */
   SPTR sym = SPTR_NULL;
   int sub;
   int any_kr;
   int ptrexpand = 0;
+  bool known_contig;
 
   adp = AD_DPTR(dtype);
 
@@ -2368,6 +2425,7 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
 
   subscr.basenm = nmex;
   basesym = 0;
+  arraysym = sptr;
   if (NME_TYPE(subscr.basenm) == NT_IND) {
     int tmpnme = NME_NM(subscr.basenm);
     int tmpsym = NME_SYM(tmpnme);
@@ -2401,6 +2459,8 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
       basenm = NME_NM(nmex);
     }
   }
+  if (arraysym <= NOSYM)
+    arraysym = array_sym_from_nme(subscr.basenm);
 
   /* record subscripts in subscr.sub[i] */
   any_kr = 0;
@@ -2427,11 +2487,12 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
     base = sdscilix;
     assert(base, "compute_sdsc_subscr: base is NULL", base, ERR_Severe);
   }
+  known_contig = is_known_contiguous_ref(arraysym, sdsc);
 
   /* compute the static descriptor linearized version of this
    * array reference.
    */
-  if (!SDSCS1G(sdsc)) {
+  if (!SDSCS1G(sdsc) && !known_contig) {
     if (!any_kr)
       ili1 = ad_icon(0);
     else
@@ -2470,7 +2531,7 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
       /* ### probably need to check this for ptrexpand, for inlined routines */
     } else {
       int j;
-      if (ptrexpand) {
+      if (ptrexpand && !known_contig) {
         if (!XBIT(58, 0x40000000)) {
           /* with section stride/offset */
           j = DESC_HDR_LEN + i * DESC_DIM_LEN + DESC_DIM_SSTRIDE;
@@ -2565,7 +2626,7 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
       subscr.offset = ad2ili(IL_KADD, ili1, ili3);
     }
   }
-  if (!SDSCS1G(sdsc) && !CONTIGATTRG(basesym) && !XBIT(28, 0x20)) {
+  if (!SDSCS1G(sdsc) && !known_contig && !XBIT(28, 0x20)) {
     /*
      * A pointer array may not be contiguous, so using the 'element'
      * size as the final multiplier is insufficient.

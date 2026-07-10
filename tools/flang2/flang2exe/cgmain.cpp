@@ -2700,6 +2700,71 @@ assumeWillAlias(int nme)
   return false;
 }
 
+static bool
+isPointerSymbol(int sym)
+{
+  if (sym <= NOSYM || (unsigned)sym >= stb.stg_avail)
+    return false;
+
+  if (DTYPEG(sym) && DTY(DTYPEG(sym)) == TY_PTR)
+    return true;
+  if (POINTERG(sym))
+    return true;
+  if (ALLOCATTRG(sym))
+    return true;
+
+  return false;
+}
+
+static bool
+isKnownSafePointerStorageSymbol(int sym)
+{
+  if (!isPointerSymbol(sym))
+    return false;
+
+  if (NOCONFLICTG(sym) || CCSYMG(sym))
+    return true;
+  if (PTRSAFEG(sym))
+    return true;
+  if (CONTIGATTRG(sym))
+    return true;
+  if (ALLOCATTRG(sym))
+    return true;
+
+  return false;
+}
+
+static bool
+isKnownSafePointerStorageAccess(int nme, int baseSym, LL_Type *accessTy)
+{
+  if (!accessTy || accessTy->data_type != LL_PTR)
+    return false;
+  if (isPointerSymbol(baseSym))
+    return false;
+
+  while (nme > 0 && (unsigned)nme < nmeb.stg_avail) {
+    const NME &entry = nmeb.stg_base[nme];
+
+    switch (entry.type) {
+    default:
+      return false;
+    case NT_IND:
+      return false;
+    case NT_MEM:
+      if (isKnownSafePointerStorageSymbol(entry.sym))
+        return true;
+      nme = entry.nm;
+      break;
+    case NT_ARR:
+    case NT_SAFE:
+      nme = entry.nm;
+      break;
+    }
+  }
+
+  return false;
+}
+
 /**
    \brief Fortran location set to "TBAA" translation
 
@@ -2707,7 +2772,8 @@ assumeWillAlias(int nme)
    the backend what may alias.
  */
 static LL_MDRef
-locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix)
+locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix,
+                    LL_Type *accessTy)
 {
   const int NAME_SZ = 32;
   char name[NAME_SZ];
@@ -2734,7 +2800,8 @@ locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix)
 
   if (!strncmp(SYMNAME(bsym), "reshap$r", 8))
     return LL_MDREF_ctor(0, 0);
-  if ((NME_SYM(nme) != bsym) && assumeWillAlias(nme))
+  if ((NME_SYM(nme) != bsym) && assumeWillAlias(nme) &&
+      !isKnownSafePointerStorageAccess(nme, bsym, accessTy))
     return omniPtr;
 
 #if defined(REVMIDLNKG)
@@ -2808,7 +2875,7 @@ get_tbaa_metadata(LL_Module *module, int ilix, OPERAND *opnd, bool isVol)
   ty = ty->sub_types[0];
   assert(ty->data_type != LL_NOTYPE, "must be a type", 0, ERR_Fatal);
 
-  myPtr = locset_to_tbaa_info(module, omniPtr, ilix);
+  myPtr = locset_to_tbaa_info(module, omniPtr, ilix, ty);
 
   if (!myPtr)
     return myPtr;

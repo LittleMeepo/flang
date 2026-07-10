@@ -224,6 +224,26 @@ lower_unset_symbols(void)
 static void save_vol_descriptors(int);
 #endif
 
+static void
+lower_propagate_contigattr(int sptr)
+{
+  int ptr, sdsc;
+
+  if (!CONTIGATTRG(sptr))
+    return;
+
+  ptr = MIDNUMG(sptr);
+  if (ptr > NOSYM) {
+    CONTIGATTRP(ptr, 1);
+  }
+
+  sdsc = SDSCG(sptr);
+  if (sdsc > NOSYM && STYPEG(sdsc) != ST_PARAM) {
+    SDSCS1P(sdsc, 1);
+    SDSCCONTIGP(sdsc, 1);
+  }
+}
+
 /* call this first so the symbol count and datatype count won't change later */
 static void
 lower_make_all_descriptors(void)
@@ -384,6 +404,7 @@ lower_make_all_descriptors(void)
       break;
     default:;
     }
+    lower_propagate_contigattr(sptr);
   }
 } /* lower_make_all_descriptors */
 
@@ -5750,4 +5771,3 @@ check_debug_alias(SPTR sptr)
     }
   }
 }
-
