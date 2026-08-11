@@ -2,6 +2,7 @@
 ! RUN: %flang -Hx,59,2 -S -emit-llvm %s -o - | FileCheck %s -check-prefix=IGNORE-DIRECTIVES
 ! RUN: %flang -Hx,59,2 -S -emit-llvm -O2 %s -o - | FileCheck %s
 ! RUN: %flang -S -emit-llvm -O2 %s -o - | FileCheck %s -check-prefix=NOVECTOR
+! RUN: %flang -Mx,183,0x1000000 -Mx,218,0x1 -S -emit-llvm -O2 %s -o - | FileCheck %s -check-prefix=NOVECTOR
 
 subroutine add(arr1,arr2,arr3,N)
   integer :: i,N

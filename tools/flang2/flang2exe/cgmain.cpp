@@ -23,6 +23,7 @@
 #include "expand.h"
 #include "fih.h"
 #include "go.h"
+#include "ll_builder.h"
 #include "ll_ftn.h"
 #include "ll_write.h"
 #include "llassem.h"
@@ -101,6 +102,9 @@ static unsigned addressElementSize;
 #define ENTOCL_PREFIX "__pgocl_"
 
 #define HOMEFORDEBUG(sptr) (XBIT(183, 8) && SCG(sptr) == SC_DUMMY)
+#define XBIT_CONTIG_MEMBER_RAW_BASE XBIT(183, 0x1000000)
+#define XBIT_CONTIG_MEMBER_ALIAS_SCOPES                                    \
+  (XBIT_CONTIG_MEMBER_RAW_BASE && XBIT(218, 0x1))
 
 #define ENABLE_CSE_OPT ((flg.opt >= 1) && !XBIT(183, 0x20) && !killCSE)
 #define ENABLE_BLK_OPT ((flg.opt >= 2) && XBIT(183, 0x400))
@@ -213,6 +217,12 @@ static LL_MDRef cached_vectorize_disable_metadata = ll_get_md_null();
 static LL_MDRef cached_unroll_enable_metadata = ll_get_md_null();
 static LL_MDRef cached_unroll_disable_metadata = ll_get_md_null();
 static LL_MDRef cached_access_group_metadata = ll_get_md_null();
+static LL_Module *cached_contig_member_alias_module;
+static SPTR cached_contig_member_alias_function = SPTR_NULL;
+static LL_MDRef cached_contig_member_alias_domain = ll_get_md_null();
+static LL_MDRef cached_contig_member_alias_scope = ll_get_md_null();
+static unsigned contig_member_symbol_scan_limit;
+static bool module_has_contig_member;
 
 static bool CG_cpu_compile = false;
 
@@ -2765,6 +2775,370 @@ isKnownSafePointerStorageAccess(int nme, int baseSym, LL_Type *accessTy)
   return false;
 }
 
+enum ContigMemberAccessKind {
+  CONTIG_MEMBER_ACCESS_NONE,
+  CONTIG_MEMBER_ACCESS_COMPILER_STORAGE,
+  CONTIG_MEMBER_ACCESS_POINTEE
+};
+
+static bool
+isContiguousPointerComponentDataMember(int sym)
+{
+  return sym > NOSYM && (unsigned)sym < stb.stg_avail &&
+         STYPEG(sym) == ST_MEMBER && DTYPEG(sym) &&
+         DTY(DTYPEG(sym)) == TY_PTR && CONTIGATTRG(sym) &&
+         !ALLOCATTRG(sym) && !CLASSG(sym);
+}
+
+static bool
+isAllocatableComponentDataMember(int sym, int *descriptorMember)
+{
+  int owner, offset, descriptor;
+
+  if (sym <= NOSYM || (unsigned)sym >= stb.stg_avail ||
+      STYPEG(sym) != ST_MEMBER || !DTYPEG(sym) ||
+      DTY(DTYPEG(sym)) != TY_PTR || !ALLOCATTRG(sym) || CLASSG(sym))
+    return false;
+
+  owner = MIDNUMG(sym);
+  if (owner <= NOSYM || (unsigned)owner >= stb.stg_avail ||
+      STYPEG(owner) != ST_MEMBER || !ALLOCATTRG(owner) || CLASSG(owner) ||
+      !DTYPEG(owner) || DTY(DTYPEG(owner)) != TY_ARRAY ||
+      SYMLKG(owner) != sym)
+    return false;
+
+  offset = SYMLKG(sym);
+  descriptor = SDSCG(owner);
+  if (offset <= NOSYM || (unsigned)offset >= stb.stg_avail ||
+      STYPEG(offset) != ST_MEMBER || MIDNUMG(offset) != sym ||
+      descriptor <= NOSYM || (unsigned)descriptor >= stb.stg_avail ||
+      descriptor != SYMLKG(offset) || STYPEG(descriptor) != ST_MEMBER ||
+      !DESCARRAYG(descriptor) || MIDNUMG(descriptor) != offset)
+    return false;
+
+  if (descriptorMember)
+    *descriptorMember = descriptor;
+  return true;
+}
+
+static bool
+isCompilerOwnedBasedArrayStorageSymbol(int sym)
+{
+  int base;
+
+  if (sym <= NOSYM || (unsigned)sym >= stb.stg_avail ||
+      STYPEG(sym) != ST_ARRAY || SCG(sym) != SC_BASED || !CCSYMG(sym) ||
+      !NOCONFLICTG(sym) || !POINTERG(sym) || ALLOCATTRG(sym) || CLASSG(sym) ||
+      SDSCG(sym))
+    return false;
+
+  base = MIDNUMG(sym);
+  return base > NOSYM && (unsigned)base < stb.stg_avail &&
+         STYPEG(base) == ST_VAR && DTYPEG(base) &&
+         DTY(DTYPEG(base)) == TY_PTR &&
+         (SCG(base) == SC_LOCAL || SCG(base) == SC_PRIVATE) &&
+         CCSYMG(base) && NOCONFLICTG(base) && PTRSAFEG(base);
+}
+
+static bool
+isContiguousPointerComponentDescriptorMember(int sym, int *dataMember)
+{
+  int offset, data;
+
+  if (sym <= NOSYM || (unsigned)sym >= stb.stg_avail ||
+      STYPEG(sym) != ST_MEMBER || !DESCARRAYG(sym) || CLASSG(sym))
+    return false;
+
+  /* Pointer components are imported as the structural chain $p -> $o -> $sd.
+   * Validate both directions before associating descriptor storage with the
+   * pointer component's target.
+   */
+  offset = MIDNUMG(sym);
+  if (offset <= NOSYM || (unsigned)offset >= stb.stg_avail ||
+      STYPEG(offset) != ST_MEMBER || SYMLKG(offset) != sym)
+    return false;
+
+  data = MIDNUMG(offset);
+  if (!isContiguousPointerComponentDataMember(data) || SYMLKG(data) != offset)
+    return false;
+
+  if (dataMember)
+    *dataMember = data;
+  return true;
+}
+
+static bool
+isAllocatableComponentDescriptorMember(int sym, int *dataMember)
+{
+  int offset, data, descriptor;
+
+  if (sym <= NOSYM || (unsigned)sym >= stb.stg_avail ||
+      STYPEG(sym) != ST_MEMBER)
+    return false;
+
+  offset = MIDNUMG(sym);
+  if (offset <= NOSYM || (unsigned)offset >= stb.stg_avail ||
+      STYPEG(offset) != ST_MEMBER || SYMLKG(offset) != sym)
+    return false;
+
+  data = MIDNUMG(offset);
+  if (!isAllocatableComponentDataMember(data, &descriptor) ||
+      descriptor != sym || SYMLKG(data) != offset)
+    return false;
+
+  if (dataMember)
+    *dataMember = data;
+  return true;
+}
+
+static ContigMemberAccessKind
+classifyContiguousPointerComponentAccess(int ilix, LL_Type *accessType,
+                                         int *dataMember)
+{
+  const ILI_OP opc = ILI_OPC(ilix);
+  const ILTY_KIND ty = IL_TYPE(opc);
+  int nme = ILI_OPND(ilix, (ty == ILTY_LOAD) ? 2 : 3);
+  bool indirect = false;
+
+  while (nme > 0 && (unsigned)nme < nmeb.stg_avail) {
+    const NME &entry = nmeb.stg_base[nme];
+
+    if (entry.type == NT_IND)
+      indirect = true;
+    /* A direct pointer-valued ST_VAR access names the pointer slot itself,
+     * not the target reached through it.
+     */
+    if (entry.type == NT_VAR && !indirect) {
+      if (entry.sym > NOSYM && (unsigned)entry.sym < stb.stg_avail &&
+          STYPEG(entry.sym) == ST_VAR && DTYPEG(entry.sym) &&
+          DTY(DTYPEG(entry.sym)) == TY_PTR && accessType &&
+          accessType->data_type == LL_PTR &&
+          isKnownSafePointerStorageSymbol(entry.sym))
+        return CONTIG_MEMBER_ACCESS_COMPILER_STORAGE;
+      /* Array assignment temporaries are compiler-created based arrays with
+       * a private, no-conflict backing allocation.  Their element accesses
+       * are disjoint from user pointer targets even though both are carried
+       * through pointer-typed symbols in the NME graph.
+       */
+      if (isCompilerOwnedBasedArrayStorageSymbol(entry.sym))
+        return CONTIG_MEMBER_ACCESS_COMPILER_STORAGE;
+    }
+    if (entry.type == NT_MEM) {
+      if (isContiguousPointerComponentDataMember(entry.sym)) {
+        if (dataMember)
+          *dataMember = entry.sym;
+        if (indirect)
+          return CONTIG_MEMBER_ACCESS_POINTEE;
+        return accessType && accessType->data_type == LL_PTR
+                   ? CONTIG_MEMBER_ACCESS_COMPILER_STORAGE
+                   : CONTIG_MEMBER_ACCESS_NONE;
+      }
+      if (isAllocatableComponentDataMember(entry.sym, nullptr)) {
+        if (!indirect) {
+          if (dataMember)
+            *dataMember = entry.sym;
+          return accessType && accessType->data_type == LL_PTR
+                     ? CONTIG_MEMBER_ACCESS_COMPILER_STORAGE
+                     : CONTIG_MEMBER_ACCESS_NONE;
+        }
+        return CONTIG_MEMBER_ACCESS_NONE;
+      }
+      if (isContiguousPointerComponentDescriptorMember(entry.sym,
+                                                        dataMember) ||
+          isAllocatableComponentDescriptorMember(entry.sym, dataMember))
+        return CONTIG_MEMBER_ACCESS_COMPILER_STORAGE;
+    }
+    nme = entry.nm;
+  }
+
+  return CONTIG_MEMBER_ACCESS_NONE;
+}
+
+static LL_BaseDataType
+getContiguousPointerComponentElementType(int dataMember)
+{
+  DTYPE dtype;
+  LL_Type *type;
+
+  if (!isContiguousPointerComponentDataMember(dataMember))
+    return LL_NOTYPE;
+
+  dtype = DTySeqTyElement(DTYPEG(dataMember));
+  while (dtype && DTY(dtype) == TY_ARRAY)
+    dtype = DTySeqTyElement(dtype);
+  if (!dtype)
+    return LL_NOTYPE;
+
+  type = make_lltype_from_dtype(dtype);
+  if (!type || type->data_type < LL_I1 || type->data_type > LL_PPC_FP128)
+    return LL_NOTYPE;
+  return type->data_type;
+}
+
+static void
+resetContiguousPointerComponentAliasScopes(LL_Module *module)
+{
+  cached_contig_member_alias_module = module;
+  cached_contig_member_alias_function = SPTR_NULL;
+  cached_contig_member_alias_domain = ll_get_md_null();
+  cached_contig_member_alias_scope = ll_get_md_null();
+  contig_member_symbol_scan_limit = 0;
+  module_has_contig_member = false;
+}
+
+static bool
+moduleHasContiguousPointerComponent(LL_Module *module)
+{
+  unsigned sym, begin;
+
+  if (cached_contig_member_alias_module != module)
+    resetContiguousPointerComponentAliasScopes(module);
+  if (module_has_contig_member)
+    return true;
+
+  begin = contig_member_symbol_scan_limit;
+  if (begin < (unsigned)stb.firstusym || begin > stb.stg_avail)
+    begin = stb.firstusym;
+  for (sym = begin; sym < stb.stg_avail; ++sym) {
+    if (getContiguousPointerComponentElementType(sym) != LL_NOTYPE) {
+      module_has_contig_member = true;
+      break;
+    }
+  }
+  contig_member_symbol_scan_limit = stb.stg_avail;
+  return module_has_contig_member;
+}
+
+static LL_MDRef
+createSelfReferentialAliasMetadata(LL_Module *module, const char *name,
+                                   LL_MDRef domain)
+{
+  LLMD_Builder builder = llmd_init(module);
+  LL_MDRef self = LL_MDREF_INITIALIZER(MDRef_Node,
+                                       ll_reserve_md_node(module));
+
+  llmd_set_class(builder, LL_PlainMDNode);
+  llmd_set_distinct(builder);
+  llmd_add_md(builder, self);
+  if (!LL_MDREF_IS_NULL(domain))
+    llmd_add_md(builder, domain);
+  llmd_add_string(builder, name);
+  return ll_finish_variable(builder, self);
+}
+
+static LL_MDRef
+getContiguousPointerComponentAliasScope(LL_Module *module)
+{
+  if (cached_contig_member_alias_module != module)
+    resetContiguousPointerComponentAliasScopes(module);
+  /* A scope also covers compiler-created array-assignment temporaries.  Keep
+   * it local to the original function so later inlining cannot pair a caller
+   * temporary with a callee pointer target that may legally reference it.
+   */
+  if (cached_contig_member_alias_function != GBL_CURRFUNC) {
+    cached_contig_member_alias_function = GBL_CURRFUNC;
+    cached_contig_member_alias_domain = ll_get_md_null();
+    cached_contig_member_alias_scope = ll_get_md_null();
+  }
+  if (!LL_MDREF_IS_NULL(cached_contig_member_alias_scope))
+    return cached_contig_member_alias_scope;
+
+  if (LL_MDREF_IS_NULL(cached_contig_member_alias_domain)) {
+    cached_contig_member_alias_domain =
+        createSelfReferentialAliasMetadata(
+            module, "flang.contiguous.pointer.component.storage.domain",
+            ll_get_md_null());
+  }
+
+  cached_contig_member_alias_scope =
+      createSelfReferentialAliasMetadata(
+          module, "flang.contiguous.pointer.component.compiler.storage",
+          cached_contig_member_alias_domain);
+  return cached_contig_member_alias_scope;
+}
+
+static bool
+isSynchronousHostOutlinedUplevelSlotLoad(int ilix, LL_Type *accessType)
+{
+  const ILI_OP opc = ILI_OPC(ilix);
+  int nme, parent;
+  SPTR sharedArg;
+
+  if (opc != IL_LDA || !accessType || accessType->data_type != LL_PTR ||
+      !gbl.outlined || !OUTLINEDG(GBL_CURRFUNC) ||
+      PARAMCTG(GBL_CURRFUNC) != 3 || TASKFNG(GBL_CURRFUNC) ||
+      ISTASKDUPG(GBL_CURRFUNC) || OMPACCFUNCKERNELG(GBL_CURRFUNC) ||
+      OMPACCFUNCDEVG(GBL_CURRFUNC))
+    return false;
+
+  nme = ILI_OPND(ilix, 2);
+  if (nme <= 0 || (unsigned)nme >= nmeb.stg_avail)
+    return false;
+
+  const NME &entry = nmeb.stg_base[nme];
+  if (entry.type != NT_IND || entry.sym <= NOSYM)
+    return false;
+
+  parent = entry.nm;
+  if (parent <= 0 || (unsigned)parent >= nmeb.stg_avail)
+    return false;
+
+  const NME &parentEntry = nmeb.stg_base[parent];
+  if (parentEntry.type != NT_VAR)
+    return false;
+
+  sharedArg = ll_get_shared_arg(GBL_CURRFUNC);
+  return sharedArg > NOSYM && SCG(sharedArg) == SC_DUMMY &&
+         parentEntry.sym == sharedArg && entry.sym != sharedArg;
+}
+
+static void
+writeContiguousPointerComponentAliasMetadata(LL_Module *module, int ilix,
+                                             OPERAND *opnd, int flags)
+{
+  int dataMember = NOSYM;
+  ContigMemberAccessKind kind;
+  LL_BaseDataType elementType;
+  LL_MDRef scope, list;
+  LL_Type *accessType;
+
+  if (!XBIT_CONTIG_MEMBER_ALIAS_SCOPES || (flags & VOLATILE_FLAG) || !opnd ||
+      !opnd->ll_type || opnd->ll_type->data_type != LL_PTR ||
+      !opnd->ll_type->sub_types[0])
+    return;
+
+  accessType = opnd->ll_type->sub_types[0];
+  kind = classifyContiguousPointerComponentAccess(ilix, accessType,
+                                                   &dataMember);
+  if (kind == CONTIG_MEMBER_ACCESS_NONE &&
+      isSynchronousHostOutlinedUplevelSlotLoad(ilix, accessType) &&
+      moduleHasContiguousPointerComponent(module)) {
+    scope = getContiguousPointerComponentAliasScope(module);
+    list = ll_get_md_node(module, LL_PlainMDNode, &scope, 1);
+    print_token(", !alias.scope ");
+    write_mdref(gbl.asmfil, module, list, 1);
+    return;
+  }
+  if (kind == CONTIG_MEMBER_ACCESS_NONE)
+    return;
+
+  if (kind == CONTIG_MEMBER_ACCESS_POINTEE) {
+    elementType = getContiguousPointerComponentElementType(dataMember);
+    if (elementType == LL_NOTYPE)
+      return;
+  } else if (!moduleHasContiguousPointerComponent(module)) {
+    return;
+  }
+
+  scope = getContiguousPointerComponentAliasScope(module);
+  list = ll_get_md_node(module, LL_PlainMDNode, &scope, 1);
+  if (kind == CONTIG_MEMBER_ACCESS_COMPILER_STORAGE)
+    print_token(", !alias.scope ");
+  else
+    print_token(", !noalias ");
+  write_mdref(gbl.asmfil, module, list, 1);
+}
+
 /**
    \brief Fortran location set to "TBAA" translation
 
@@ -2913,6 +3287,7 @@ write_tbaa_metadata(LL_Module *mod, int ilix, OPERAND *opnd, int flags)
       write_mdref(gbl.asmfil, mod, md, 1);
     }
   }
+  writeContiguousPointerComponentAliasMetadata(mod, ilix, opnd, flags);
 }
 
 /**

@@ -5518,7 +5518,10 @@ POWER Modifications
 Enable auto initialization of stack memory to 64bit signaling NaNs.
 
 .XF "218:"
-reserved
+LLVM scoped alias metadata for contiguous pointer components
+.XB 0x01:
+Scope compiler-owned pointer, descriptor, capture, and array-temporary storage
+away from contiguous pointer-component targets.  Requires -Mx,183,0x1000000.
 
 .XF "220:"
 Enable tuning code for -Minline.
