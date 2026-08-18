@@ -5518,7 +5518,11 @@ POWER Modifications
 Enable auto initialization of stack memory to 64bit signaling NaNs.
 
 .XF "218:"
-reserved
+LLVM lowering for contiguous pointer components
+.XB 0x02:
+(Fortran only) Enable flang2 raw-base canonicalization for recognized
+known-contiguous pointer-component references.
+Invoke this through the Classic Flang driver with -Mx,218,0x2.
 
 .XF "220:"
 Enable tuning code for -Minline.
