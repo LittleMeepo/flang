@@ -61,6 +61,7 @@ static void store_aret(int);
 
 static void create_array_subscr(int nmex, SPTR sym, DTYPE dtype, int nsubs,
                                 int *subs, int ilix);
+/* known_contig 由调用者统一判定，并传给每一维的 pointer-subscript 构造。 */
 static int add_ptr_subscript(int, int, int, int, int, int, ADSC *, int, int,
                              bool);
 
@@ -1669,50 +1670,91 @@ compute_nme(SPTR sptr, int constant, int basenm)
   return nme;
 }
 
+/*
+ * 从数组引用的 NME（Name/Memory Expression）中找出实际数组符号。
+ *
+ * 派生类型数组成员 `qmt(ivar)%pv(i,j)` 的地址链还包含 qmt(ivar) 的
+ * NT_ARR/NT_MEM 包装；仅看最终 base symbol 可能得到 qmt，而不是带
+ * CONTIGATTR 的 pv。这里沿 nm 链跳过包装节点，返回遇到的第一个变量或
+ * 成员符号。NME 索引异常或链结束时返回 SPTR_NULL，保持保守路径。
+ */
 static SPTR
 array_sym_from_nme(int nme)
 {
+  /* 正数且小于 stg_avail 才是可读取的 NME 表项。 */
   while (nme > 0 && (unsigned)nme < nmeb.stg_avail) {
+    /* 缓存节点类别，后面的判断不重复读取同一表项。 */
     NT_KIND kind = nmeb.stg_base[nme].type;
 
+    /*
+     * NT_VAR/NT_MEM 的 sym 才是本引用对应的变量或成员；例如
+     * NT_MEM(pv, ...) 在这里返回 pv，而不是继续走到外层 qmt。
+     */
     if (kind == NT_VAR || kind == NT_MEM)
       return nmeb.stg_base[nme].sym;
+
+    /* NT_ARR/NT_IND/NT_SAFE 等包装节点通过 nm 指向更内层的 NME。 */
     nme = nmeb.stg_base[nme].nm;
   }
 
+  /* 0、越界索引或没有变量/成员终点的链均表示“无法证明”。 */
   return SPTR_NULL;
 }
 
+/* 在读取 STYPE/属性前验证 symbol-table 索引，避免把共享字段值当作 sptr。 */
 static bool
 is_valid_sptr(SPTR sptr)
 {
+  /* NOSYM/负值不是符号；stg_avail 是当前符号表首个不可用下标。 */
   return sptr > NOSYM && (unsigned)sptr < stb.stg_avail;
 }
 
+/*
+ * 对定义了 REVMIDLNK 的 symbol kind，从隐藏 MIDNUM（例如普通变量的 $p）
+ * 反查其 owner。ST_MEMBER 不在白名单内：它的同一物理槽位语义是 FINAL，
+ * 读取成 REVMIDLNK 会把小整数误当 symbol index。返回值也必须再次验界。
+ */
 static SPTR
 reverse_midnum_owner(SPTR sptr)
 {
+  /* 在读取 STYPEG 前先拒绝空值和越界索引。 */
   if (!is_valid_sptr(sptr))
     return SPTR_NULL;
 
+  /*
+   * symtab.n 只为以下 symbol kind 定义 REVMIDLNK；不能用宽泛的
+   * `STYPE != ST_MEMBER` 替代该白名单，因为其它 kind 也可能复用该槽位。
+   */
   switch (STYPEG(sptr)) {
   case ST_IDENT:
   case ST_VAR:
   case ST_ARRAY:
   case ST_STRUCT:
   case ST_UNION:
+    /* 读取隐藏符号记录的反向链接，例如 pv$p -> pv。 */
     sptr = (SPTR)REVMIDLNKG(sptr);
+    /* 反向链接同样来自符号表字段，返回前必须再次验证其值域。 */
     return is_valid_sptr(sptr) ? sptr : SPTR_NULL;
   default:
+    /* ST_MEMBER 等未定义 REVMIDLNK 语义的类型按“没有 owner”处理。 */
     return SPTR_NULL;
   }
 }
 
+/*
+ * 判断单个 symbol 是否携带“数组布局已知连续”的证据。
+ *
+ * 证据可以直接位于当前 symbol，也可以位于隐藏 MIDNUM 的合法 owner。
+ * ALLOCATABLE 按 Fortran 语义总是连续；这里必须检查由 flang1 序列化到
+ * flang2 的 ALLOCATTR，而不是未被导入的 flang1 内部 ALLOC 状态。
+ */
 static bool
 is_known_contiguous_symbol(SPTR sptr)
 {
+  /* 仅在当前符号没有直接证据时才会写入其反向 MIDNUM owner。 */
   SPTR owner;
 
+  /* 属性宏要求合法符号索引；异常/缺失 symbol 直接走保守路径。 */
   if (!is_valid_sptr(sptr))
     return false;
 
@@ -1720,31 +1762,56 @@ is_known_contiguous_symbol(SPTR sptr)
    * ALLOCATABLE attribute, propagated from the front end) rather than the
    * ALLOC flag, which is not imported into flang2 and would never be set here.
    */
+  /* 当前符号自身声明 ALLOCATABLE/CONTIGUOUS，已经足以证明连续。 */
   if (ALLOCATTRG(sptr) || CONTIGATTRG(sptr))
     return true;
 
+  /*
+   * 当前符号可能是隐藏 pv$p；只对 reverse_midnum_owner() 白名单允许的
+   * 类型反查 pv，再复用 owner 上由 flang1 传播/导入的属性。
+   */
   owner = reverse_midnum_owner(sptr);
   if (owner != SPTR_NULL && (ALLOCATTRG(owner) || CONTIGATTRG(owner)))
     return true;
 
-  return false;
-}
-
-static bool
-is_known_contiguous_ref(SPTR sptr, SPTR sdsc)
-{
-  if (is_known_contiguous_symbol(sptr))
-    return true;
-
-  if (is_valid_sptr(sdsc) && SDSCCONTIGG(sdsc))
-    return true;
-
+  /* 当前 symbol 和合法 owner 都没有连续性证据。 */
   return false;
 }
 
 /*
- * compute subscript expressions using descriptors
- * only for PGF90
+ * 汇总引用级连续性证据：优先检查数组/owner symbol，再检查 descriptor
+ * 的 SDSCCONTIG。任一索引无效或没有证据都返回 false，让调用者保留
+ * SSTRIDE/SOFFSET/BYTE_LEN 等一般 pointer 地址计算。
+ */
+static bool
+is_known_contiguous_ref(SPTR sptr, SPTR sdsc)
+{
+  /* 源对象/隐藏 pointer symbol 的属性是第一类证据。 */
+  if (is_known_contiguous_symbol(sptr))
+    return true;
+
+  /*
+   * 某些路径只能稳定取得 descriptor；SDSCCONTIG 是 lowering 已写入的
+   * 等价证据，但读取它之前仍需验证 sdsc 是有效符号索引。
+   */
+  if (is_valid_sptr(sdsc) && SDSCCONTIGG(sdsc))
+    return true;
+
+  /* 两类证据都不存在时，调用者必须保留一般 descriptor 地址计算。 */
+  return false;
+}
+
+/*
+ * 使用 array descriptor 为 PGF90 数组引用构造下标和最终地址表达式。
+ *
+ * 本函数先从 NME 恢复真正的数组/member symbol，再统一计算 known_contig。
+ * 一般 pointer 的第 i 维近似为
+ *
+ *   (sub_i * SSTRIDE_i + SOFFSET_i) * LMULT_i
+ *
+ * known-contiguous 引用则可直接使用第一维下标，并跳过 pointer-section 的
+ * SSTRIDE/SOFFSET；第二维及更高维的 LMULT、LBASE 和下界修正仍然保留。
+ * 例如 `pv(k,j)` 中 k 是第一维循环变量，j*LMULT(1) 仍参与基址计算。
  */
 
 static void
@@ -1755,6 +1822,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
   int ili1, ili2, ili3;
   int base = 0;
   int basenm = 0, basesym;
+  /* 从 NME 恢复的源码数组/member，用于读取 CONTIGATTR/ALLOCATTR。 */
   SPTR arraysym;
   DTYPE dtype;  /* array data type */
   ADSC *adp;  /* array descriptor */
@@ -1769,6 +1837,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
   ISZ_T coffset;
   int zoffset;
   int oldnme;
+  /* symbol 属性与 descriptor 标志汇总后的单一连续性判定。 */
   bool known_contig;
 
   dtype = ILM_DTyOPND(ilmp, 3);
@@ -1899,6 +1968,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
         PARREFG(tmpsym) && !is_llvm_local_private(tmpsym))
       oldnme = tmpnme;
   }
+  /* 从完整 NME 中提取 pv，而不是只依赖包含它的 qmt/base symbol。 */
   arraysym = array_sym_from_nme(oldnme);
   if (oldnme && NME_TYPE(oldnme) == NT_VAR) {
     basesym = NME_SYM(oldnme);
@@ -1923,6 +1993,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
       /* get corresponding symbol */
       basesym = ILM_OPND(basep, 2);
     }
+    /* 部分 ILM 形状没有可遍历的 NME；此时退回原有 basesym。 */
     if (arraysym <= NOSYM)
       arraysym = (SPTR)basesym;
     if (basesym && XBIT(58, 0x8000000) && POINTERG(basesym))
@@ -1962,8 +2033,10 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
     base = ILI_OF(base);
     assert(base, "compute_sdsc_subscr: base is NULL", base, ERR_Severe);
   }
+  /* 所有入口在使用属性前都必须得到一个确定或可保守拒绝的 arraysym。 */
   if (arraysym <= NOSYM)
     arraysym = (SPTR)basesym;
+  /* 后续三个地址决策共享这一结果，避免各处使用不同的连续性定义。 */
   known_contig = is_known_contiguous_ref(arraysym, sdsc);
 
   /* compute the static descriptor linearized version of this
@@ -1974,6 +2047,10 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
     offset = ad_icon(0);
   else
     offset = ad1ili(IL_KCON, stb.k0);
+  /*
+   * 已知 unit stride 时直接把第一维放入 ili1，并令 fi=1；后续循环从
+   * 第二维开始，不再生成 sub_1*LMULT(0) 的一般 descriptor 形式。
+   */
   if (!SDSCS1G(sdsc) && !known_contig) {
     ili1 = offset;
   } else {
@@ -2030,6 +2107,7 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
      *  (subscr.sub[i] * sd[DIM_SSTRIDE(i)] + sd[DIM_SOFFSET(i)]) *
      * sd[DIM_LMULT(i)]
      */
+    /* known_contig 继续传给逐维 helper，控制 SSTRIDE/SOFFSET 的读取。 */
     ili1 = add_ptr_subscript(i, subscr.sub[i], ili1, base, basesym, basenm, adp,
                              ptrexpand, any_kr, known_contig);
   }
@@ -2077,6 +2155,11 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
       subscr.offset = ad2ili(IL_KADD, ili1, ili3);
     }
   }
+  /*
+   * 只有一般 pointer 才用 descriptor.BYTE_LEN 覆盖静态 element size。
+   * known-contiguous real(8) 可保持由类型得到的 8-byte scale；动态字符等
+   * 未满足安全条件的路径仍会在这里读取 runtime byte length。
+   */
   if (!SDSCS1G(sdsc) && !known_contig && !XBIT(28, 0x20)) {
 /*
  * A pointer array may not be contiguous, so using the 'element'
@@ -2166,6 +2249,14 @@ compute_sdsc_subscr(ILM *ilmp, bool bigobj)
   }
 }
 
+/*
+ * 把第 i 维下标项累加到线性化 offset。
+ *
+ * ptrexpand 表示一般 pointer 可能是带 stride/offset 的 section，因此需要
+ * 读取 descriptor 的 DIM_SSTRIDE/DIM_SOFFSET。若调用者已证明整个引用
+ * known-contiguous，这两个运行时修正不应重新加入；DIM_LMULT 仍用于高维
+ * 线性化。该函数只构造下标，不承担 alias/noalias 判断。
+ */
 static int
 add_ptr_subscript(int i, int sub, int ili1, int base, int basesym, int basenm,
                   ADSC *adp, int ptrexpand, int any_kr, bool known_contig)
@@ -2194,6 +2285,7 @@ add_ptr_subscript(int i, int sub, int ili1, int base, int basesym, int basenm,
       ili3 = ad3ili(IL_LD, ili3, nme, MSZ_WORD);
     /* ### probably need to check this for ptrexpand, for inlined routines */
   } else {
+    /* CONTIGUOUS 保证 unit-stride target；一般 pointer 才展开 section 信息。 */
     if (ptrexpand && !known_contig) {
       if (!XBIT(58, 0x40000000)) {
         /* with section stride/offset */
@@ -2358,6 +2450,15 @@ get_sdsc_element(SPTR sdsc, int indx, int membase, int membase_nme)
   return ili;
 }
 
+/*
+ * 从已经展开为 NME、显式 subscripts 和 descriptor 地址的输入，构造数组
+ * 下标表达式。它与 compute_sdsc_subscr() 服务于不同 ILM 入口，但必须使用
+ * 同一套 known-contiguous 规则；否则同一个 pointer 从不同语法/内联路径
+ * 进入时会得到不同的 stride 与 byte-length 处理。
+ *
+ * sptr 可直接给出数组 symbol；缺失时用 nmex 恢复。例如 member 引用可从
+ * `NT_MEM(pv, NT_ARR(qmt(...)))` 找到 pv，再判断 CONTIGATTR。
+ */
 static void
 create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
                    int ilix, int sdscilix)
@@ -2367,12 +2468,14 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
   int ili1, ili2, ili3, ili4, ili5;
   int base = 0;
   int basenm = 0, basesym;
+  /* 优先来自参数 sptr，缺失时从 subscr.basenm 的 NME 链恢复。 */
   SPTR arraysym;
   ADSC *adp; /* array descriptor */
   SPTR sym = SPTR_NULL;
   int sub;
   int any_kr;
   int ptrexpand = 0;
+  /* 与 compute_sdsc_subscr() 含义相同，控制三处 descriptor 展开决策。 */
   bool known_contig;
 
   adp = AD_DPTR(dtype);
@@ -2452,6 +2555,7 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
 
   subscr.basenm = nmex;
   basesym = 0;
+  /* 优先使用调用者给出的数组符号；它比 containing base 更接近源码对象。 */
   arraysym = sptr;
   if (NME_TYPE(subscr.basenm) == NT_IND) {
     int tmpnme = NME_NM(subscr.basenm);
@@ -2486,6 +2590,7 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
       basenm = NME_NM(nmex);
     }
   }
+  /* sptr 缺失时再沿 NME 恢复，失败则后续判定自然返回保守的 false。 */
   if (arraysym <= NOSYM)
     arraysym = array_sym_from_nme(subscr.basenm);
 
@@ -2514,11 +2619,13 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
     base = sdscilix;
     assert(base, "compute_sdsc_subscr: base is NULL", base, ERR_Severe);
   }
+  /* 与 compute_sdsc_subscr() 共用 symbol/descriptor 两类连续性证据。 */
   known_contig = is_known_contiguous_ref(arraysym, sdsc);
 
   /* compute the static descriptor linearized version of this
    * array reference.
    */
+  /* 已知连续时第一维直接进入 offset，高维循环从 fi=1 开始。 */
   if (!SDSCS1G(sdsc) && !known_contig) {
     if (!any_kr)
       ili1 = ad_icon(0);
@@ -2558,6 +2665,7 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
       /* ### probably need to check this for ptrexpand, for inlined routines */
     } else {
       int j;
+      /* 无连续性证据时才从 descriptor 展开 pointer section stride/offset。 */
       if (ptrexpand && !known_contig) {
         if (!XBIT(58, 0x40000000)) {
           /* with section stride/offset */
@@ -2653,6 +2761,7 @@ create_sdsc_subscr(int nmex, SPTR sptr, int nsubs, int *subs, DTYPE dtype,
       subscr.offset = ad2ili(IL_KADD, ili1, ili3);
     }
   }
+  /* 一般 pointer 使用 runtime BYTE_LEN；known-contiguous 保留静态类型尺度。 */
   if (!SDSCS1G(sdsc) && !known_contig && !XBIT(28, 0x20)) {
     /*
      * A pointer array may not be contiguous, so using the 'element'

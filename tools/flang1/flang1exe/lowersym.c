@@ -224,28 +224,64 @@ lower_unset_symbols(void)
 static void save_vol_descriptors(int);
 #endif
 
+/*
+ * 将源码对象上的 CONTIGUOUS 语义传播到 lowering 实际使用的隐藏符号。
+ *
+ * 例如派生类型成员
+ *
+ *   real(8), pointer, contiguous :: pv(:)
+ *
+ * 在符号表中除了 owner `pv`，还会生成保存当前 target 地址的 `pv$p`
+ * （MIDNUM）和数组描述符 `pv$sd`（SDSC）。后续地址生成可能只看到隐藏
+ * 符号，所以仅在 owner 上保留 CONTIGATTR 不够。
+ *
+ * 对 descriptor 总是记录第一维 unit stride（SDSCS1）。只有元素字节长度
+ * 可静态确定时，才同时设置 SDSCCONTIG 和 BYTELEN；flang1 的 section
+ * lowering 把这两个字段视为成对不变量。延迟/假定长度字符必须继续从
+ * runtime descriptor 取得 byte length，不能在这里固化。
+ */
 static void
 lower_propagate_contigattr(int sptr)
 {
+  /* ptr/sdsc 分别接收 owner 的隐藏 data-pointer 与 descriptor symbol。 */
   int ptr, sdsc;
+  /* dtype 是数组类型，eldtype 是去掉 TY_ARRAY 后的元素类型。 */
   DTYPE dtype, eldtype;
 
+  /* 普通非连续 pointer 不改变原有 descriptor/stride 处理。 */
   if (!CONTIGATTRG(sptr))
     return;
 
+  /* MIDNUM 是 owner 到隐藏 data-pointer storage（如 pv$p）的正向链接。 */
   ptr = MIDNUMG(sptr);
   if (ptr > NOSYM) {
     CONTIGATTRP(ptr, 1);
   }
 
+  /* ST_PARAM 不是可写的运行时 array descriptor，不能在此设置状态位。 */
   sdsc = SDSCG(sptr);
   if (sdsc > NOSYM && STYPEG(sdsc) != ST_PARAM) {
+    /* CONTIGUOUS 至少保证 Fortran 第一维相邻元素之间的 stride 为 1。 */
     SDSCS1P(sdsc, 1);
+
+    /*
+     * SDSCCONTIG 的消费者会把 BYTELEN 当静态常量使用，因此只有“数组、
+     * 非 assumed-length、非 adjusted-length”同时成立时才继续求元素长度。
+     */
     dtype = DTYPEG(sptr);
     if (dtype && DTY(dtype) == TY_ARRAY && !ASSUMLENG(sptr) &&
         !ADJLENG(sptr)) {
+      /* DDTG(TY_ARRAY) 取得数组元素类型，而不是 descriptor/数组整体类型。 */
       eldtype = DDTG(dtype);
+      /*
+       * real(8) 等静态元素类型可写入 BYTELEN=8；deferred-length character
+       * 的实际长度由关联 target 决定，必须保留 descriptor-derived 路径。
+       */
       if (eldtype != DT_DEFERCHAR && eldtype != DT_DEFERNCHAR) {
+        /*
+         * 两个字段必须成对设置：SDSCCONTIG 选择静态 byte-length 路径，
+         * BYTELEN 则为该路径提供真实的每元素字节数。
+         */
         SDSCCONTIGP(sdsc, 1);
         BYTELENP(sdsc, size_of(eldtype));
       }
@@ -253,7 +289,12 @@ lower_propagate_contigattr(int sptr)
   }
 }
 
-/* call this first so the symbol count and datatype count won't change later */
+/*
+ * 预先遍历全部用户符号，创建 lowering 所需的 pointer、offset 和 array
+ * descriptor 隐藏符号，使后续阶段不再改变符号/类型表规模。本提交还在
+ * 每个 owner 的隐藏符号准备完成后调用 lower_propagate_contigattr()。
+ * 例如 pv 的 MIDNUM/SDSC 只有在本函数建立后，才能可靠标记 pv$p/pv$sd。
+ */
 static void
 lower_make_all_descriptors(void)
 {
@@ -413,6 +454,10 @@ lower_make_all_descriptors(void)
       break;
     default:;
     }
+    /*
+     * 放在 switch 之后，保证 sym_get_ptr()/descriptor 创建已经完成；这样
+     * owner 的 MIDNUM/SDSC 链接可用于定位并标记对应的隐藏符号。
+     */
     lower_propagate_contigattr(sptr);
   }
 } /* lower_make_all_descriptors */
