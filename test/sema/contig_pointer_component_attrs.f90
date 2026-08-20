@@ -4,9 +4,11 @@
 ! SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 !
 
-! Ensure lowering preserves CONTIGUOUS on the hidden data pointer and marks
-! the pointer-component descriptor as contiguous with a unit-stride leading
-! dimension.
+! 一个源码 pointer component 会展开为 owner `pv`、隐藏 data-pointer
+! storage `pv$p` 和 descriptor `pv$sd`。该测试直接检查 flang1 符号输出，
+! 确保 CONTIGUOUS 不只停留在 owner：$p 获得 CONTIGATTR，$sd 获得第一维
+! unit-stride 与 contiguous 标志。pv$p 的 pointer- 是预期结果，因为它是
+! 编译器生成的地址槽位，不是另一个用户可见的 Fortran POINTER 声明。
 
 ! RUN: %flang1 %s -opt 0 -q 0 1 -q 47 1 | FileCheck %s
 
@@ -23,6 +25,7 @@ module contig_pointer_component_attrs
 
 contains
 
+  ! 引用 q%pv 迫使该 component 及其隐藏符号进入 lowering/symbol dump。
   logical function has_target(q)
     type(field), intent(in) :: q
 

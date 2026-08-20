@@ -1601,6 +1601,11 @@ nullify_member_after(int ast, int std, int sptr)
 /** \brief Declare a private symbol which may be based on the attributes of
            an existing symbol.
 
+    为 OpenMP PRIVATE/FIRSTPRIVATE 等语义创建独立符号，并复制原对象需要
+    保留的类型、pointer/allocatable 属性，再创建 private descriptor。
+    对 `firstprivate(p)`，新符号代表 worker 内的 p；本提交保证它还继承
+    CONTIGATTR，使后续隐藏 $p/$sd 生成与原连续 pointer 保持一致。
+
     If the symbol doesn't exist (its stype is ST_UNKNOWN), it's assumed that the
     private variable will be a scalar variable.
  */
@@ -1639,6 +1644,11 @@ decl_private_sym(int sptr)
     ALLOCP(new, ALLOCG(sptr));
     POINTERP(new, POINTERG(sptr));
     ALLOCATTRP(new, ALLOCATTRG(sptr));
+    /*
+     * PRIVATE/FIRSTPRIVATE 会创建新的 owner symbol。必须把 CONTIGUOUS
+     * 一并复制，否则例如 `firstprivate(p)` 中原本连续的 p 到 outlined
+     * worker 后会退化成一般 pointer，并重新引入 runtime stride 地址式。
+     */
     CONTIGATTRP(new, CONTIGATTRG(sptr));
     SCP(new, SC_BASED);
     set_descriptor_sc(SC_PRIVATE);

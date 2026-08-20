@@ -2700,6 +2700,13 @@ assumeWillAlias(int nme)
   return false;
 }
 
+/*
+ * 判断符号是否表示 pointer-like storage。
+ *
+ * Classic Flang 中这种语义可能来自底层 TY_PTR、Fortran POINTER，或始终
+ * 连续的 ALLOCATABLE。先验证 sptr 边界，避免在 TBAA 构造阶段读取损坏或
+ * 不属于符号表的索引。
+ */
 static bool
 isPointerSymbol(int sym)
 {
@@ -2716,6 +2723,14 @@ isPointerSymbol(int sym)
   return false;
 }
 
+/*
+ * 判断一个 pointer-like symbol 是否属于编译器已知安全的“指针值存储”。
+ *
+ * 这里判断的是存放地址值的槽位，例如 `qmt%pv$p`，不是该地址所指向的
+ * real payload。NOCONFLICT/CCSYM/PTRSAFE 是已有的 storage 级证据；
+ * CONTIGATTR/ALLOCATTR 则标识由前端生成并可精确描述的连续 pointer 或
+ * allocatable storage。任何普通、未知 pointer 都返回 false。
+ */
 static bool
 isKnownSafePointerStorageSymbol(int sym)
 {
@@ -2734,38 +2749,65 @@ isKnownSafePointerStorageSymbol(int sym)
   return false;
 }
 
+/*
+ * 判断一次 pointer-valued load/store 是否可以绕过 assumeWillAlias() 的
+ * 全局保守回退，并继续为 pointer storage 构造精确 TBAA。
+ *
+ * 必须同时满足：
+ *   1. accessTy 是 LL_PTR，只改善“地址值槽位”的访问，绝不放宽 pointee；
+ *   2. baseSym 本身不是 pointer-like，防止从未知 pointer root 派生；
+ *   3. 完整 NME 链中至少有一个安全的 NT_MEM storage；
+ *   4. 链上没有 NT_IND/未知节点，并最终到达同一个 baseSym 的 NT_VAR。
+ *
+ * 正例 `qmt(ivar)%pv$p` 的链近似为
+ *
+ *   NT_MEM(pv$p) -> NT_ARR(qmt) -> NT_VAR(qmt)
+ *
+ * 可记录 foundSafeStorage 并到达 qmt 根。反例 `qmt%inner%pv$p` 中 inner
+ * 是普通 pointer，链上出现 NT_IND；即使叶子 pv$p 有 CONTIGATTR，也必须
+ * 立即回退 unlimited-pointer TBAA。
+ */
 static bool
 isKnownSafePointerStorageAccess(int nme, int baseSym, LL_Type *accessTy)
 {
   bool foundSafeStorage = false;
 
+  /* 非 pointer value（如 real payload 或 descriptor i64 字段）不适用例外。 */
   if (!accessTy || accessTy->data_type != LL_PTR)
     return false;
+  /* pointer root 的来源/关联关系未知，不能借 member 白名单放宽整条路径。 */
   if (isPointerSymbol(baseSym))
     return false;
 
+  /* 必须检查完整 NME 链；在叶子 member 命中后提前返回会漏掉更深的 NT_IND。 */
   while (nme > 0 && (unsigned)nme < nmeb.stg_avail) {
     const NME &entry = nmeb.stg_base[nme];
 
     switch (entry.type) {
     default:
+      /* 未建模的 NME kind 一律 fail closed。 */
       return false;
     case NT_IND:
+      /* 任意间接解引用都可能经普通 pointer 改变 storage identity。 */
       return false;
     case NT_MEM:
+      /* 命中安全成员只记录事实，仍要继续扫描到根并排除后续 NT_IND。 */
       if (isKnownSafePointerStorageSymbol(entry.sym))
         foundSafeStorage = true;
       nme = entry.nm;
       break;
     case NT_ARR:
     case NT_SAFE:
+      /* 数组索引/既有 safe 包装不改变 storage owner，继续向根遍历。 */
       nme = entry.nm;
       break;
     case NT_VAR:
+      /* 只有落到 locset_to_tbaa_info() 计算出的同一根符号才可接受。 */
       return foundSafeStorage && entry.sym == baseSym;
     }
   }
 
+  /* 越界、断链或未到达 NT_VAR 根都不构造精确 TBAA。 */
   return false;
 }
 
@@ -2774,6 +2816,11 @@ isKnownSafePointerStorageAccess(int nme, int baseSym, LL_Type *accessTy)
 
    In Fortran, there isn't any TBAA. But we use the LLVM mechanism to hint to
    the backend what may alias.
+
+   将一条 ILI memory access 的 NME location set 转换成 LLVM TBAA 节点。
+   accessTy 是本次实际 load/store 的值类型；本提交把它传入，是为了让
+   pointer-storage 例外严格限定为 LL_PTR，而不是仅凭符号名误放宽 real
+   payload、descriptor 整数字段或其它访问。
  */
 static LL_MDRef
 locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix,
@@ -2804,6 +2851,11 @@ locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix,
 
   if (!strncmp(SYMNAME(bsym), "reshap$r", 8))
     return LL_MDREF_ctor(0, 0);
+  /*
+   * 原路径只要 assumeWillAlias() 看到 pointer 就回退 omni。现在仅当完整
+   * NME 证明这是直接、安全的 pointer-storage access 时继续生成 typed
+   * TBAA；普通 pointer、NT_IND 和未知链仍返回 omniPtr。
+   */
   if ((NME_SYM(nme) != bsym) && assumeWillAlias(nme) &&
       !isKnownSafePointerStorageAccess(nme, bsym, accessTy))
     return omniPtr;
@@ -2860,6 +2912,11 @@ locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix,
    \param isVol   Is this a volatile access?
 
    To do this correctly for C, we have use the effective type.
+
+   为一条具体 load/store 生成最终 `!tbaa` access tag。函数先从 address
+   operand 取出实际被访问的 value type，再交给 locset_to_tbaa_info()
+   选择 typed storage node 或 unlimited-pointer node。volatile 访问始终
+   保守；返回的三元组 `{type, type, 0}` 只描述该 storage access。
  */
 static LL_MDRef
 get_tbaa_metadata(LL_Module *module, int ilix, OPERAND *opnd, bool isVol)
@@ -2876,9 +2933,14 @@ get_tbaa_metadata(LL_Module *module, int ilix, OPERAND *opnd, bool isVol)
   if (isVol)
     return omniPtr;
 
+  /*
+   * opnd 自身是 memory address（LL_PTR），sub_types[0] 才是实际访问类型。
+   * 例如 `load ptr, ptr %pv_storage` 得到 LL_PTR；`load double` 得到浮点型。
+   */
   ty = ty->sub_types[0];
   assert(ty->data_type != LL_NOTYPE, "must be a type", 0, ERR_Fatal);
 
+  /* 传入真实 access type，使精确例外只作用于 pointer-valued access。 */
   myPtr = locset_to_tbaa_info(module, omniPtr, ilix, ty);
 
   if (!myPtr)
