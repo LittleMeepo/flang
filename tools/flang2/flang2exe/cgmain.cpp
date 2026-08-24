@@ -2700,31 +2700,57 @@ assumeWillAlias(int nme)
   return false;
 }
 
+/*
+ * 只识别直接访问派生类型 pointer 成员隐藏地址槽的情形。
+ * 这里证明的是地址槽本身可以使用精确 TBAA，不证明 pointee 彼此不别名，
+ * 也不把 CONTIGUOUS 的含义扩大为 noalias。
+ */
 static bool
 isDirectPointerComponentStorageAccess(int nme, int base, LL_Type *accessTy)
 {
+  /*
+   * 实际读写值必须是 LL_PTR，因而不会放宽 real 等 payload 访问。
+   * nme 和 base 还必须是 NME 表中的有效正索引；任一条件失败都保守返回。
+   */
   if (!accessTy || accessTy->data_type != LL_PTR || nme <= 0 ||
       (unsigned)nme >= nmeb.stg_avail || base <= 0 ||
       (unsigned)base >= nmeb.stg_avail)
     return false;
 
+  /* 当前叶子 NME 描述本次实际访问的内存对象。 */
   const NME &entry = nmeb.stg_base[nme];
+  /* 叶子 NME 的符号必须就是编译器生成的 pointer 成员地址槽。 */
   const SPTR storage = entry.sym;
+  /*
+   * NT_MEM 限定为成员访问，ST_MEMBER 排除普通变量；TY_PTR 限定地址槽，
+   * NOCONFLICT 则提供该编译器管理存储可使用精确 TBAA 的既有证据。
+   */
   if (entry.type != NT_MEM || !SptrValidRange(storage) ||
       STYPEG(storage) != ST_MEMBER || !DTYPEG(storage) ||
       DTY(DTYPEG(storage)) != TY_PTR || !NOCONFLICTG(storage))
     return false;
 
+  /* base 已通过范围检查，因此可以直接读取对应 NME，避免宏的重复检查。 */
   const NME &baseEntry = nmeb.stg_base[base];
+  /*
+   * 根必须是普通 NT_VAR；zbasenme_of 返回同一 base，保证完整路径中没有
+   * NT_IND 等 pointer 解引用，拒绝 qmt%inner%pv 这类间接成员路径。
+   */
   if (baseEntry.type != NT_VAR || zbasenme_of(nme) != base)
     return false;
 
+  /* 根符号用于排除从普通 pointer 或 allocatable 自身派生的访问。 */
   const SPTR root = baseEntry.sym;
+  /*
+   * 根符号必须有效且不是任何 pointer-like 对象；否则继续使用 omnipotent
+   * TBAA，避免把普通 pointer/allocatable 的地址或 payload 错判为成员槽。
+   */
   if (!SptrValidRange(root) ||
       (DTYPEG(root) && DTY(DTYPEG(root)) == TY_PTR) || POINTERG(root) ||
       ALLOCATTRG(root))
     return false;
 
+  /* 仅允许调用方跳过本次 omniPtr 回退，后续 TBAA 构造逻辑保持不变。 */
   return true;
 }
 
@@ -2733,6 +2759,8 @@ isDirectPointerComponentStorageAccess(int nme, int base, LL_Type *accessTy)
 
    In Fortran, there isn't any TBAA. But we use the LLVM mechanism to hint to
    the backend what may alias.
+
+   \param accessTy 实际 load/store 的值类型，用于把例外严格限制为地址槽访问。
  */
 static LL_MDRef
 locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix,
@@ -2763,6 +2791,10 @@ locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix,
 
   if (!strncmp(SYMNAME(bsym), "reshap$r", 8))
     return LL_MDREF_ctor(0, 0);
+  /*
+   * 原有前两个条件识别可能别名的成员访问；只有严格匹配直接 pointer 成员
+   * 地址槽时才绕过 omnipotent TBAA，其他访问仍沿用原来的保守返回。
+   */
   if ((NME_SYM(nme) != bsym) && assumeWillAlias(nme) &&
       !isDirectPointerComponentStorageAccess(nme, base, accessTy))
     return omniPtr;
@@ -2838,6 +2870,7 @@ get_tbaa_metadata(LL_Module *module, int ilix, OPERAND *opnd, bool isVol)
   ty = ty->sub_types[0];
   assert(ty->data_type != LL_NOTYPE, "must be a type", 0, ERR_Fatal);
 
+  /* 传入去掉地址层后的实际访问值类型，让 helper 区分地址槽和 payload。 */
   myPtr = locset_to_tbaa_info(module, omniPtr, ilix, ty);
 
   if (!myPtr)
