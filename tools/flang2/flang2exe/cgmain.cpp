@@ -2700,6 +2700,34 @@ assumeWillAlias(int nme)
   return false;
 }
 
+static bool
+isDirectPointerComponentStorageAccess(int nme, int base, LL_Type *accessTy)
+{
+  if (!accessTy || accessTy->data_type != LL_PTR || nme <= 0 ||
+      (unsigned)nme >= nmeb.stg_avail || base <= 0 ||
+      (unsigned)base >= nmeb.stg_avail)
+    return false;
+
+  const NME &entry = nmeb.stg_base[nme];
+  const SPTR storage = entry.sym;
+  if (entry.type != NT_MEM || !SptrValidRange(storage) ||
+      STYPEG(storage) != ST_MEMBER || !DTYPEG(storage) ||
+      DTY(DTYPEG(storage)) != TY_PTR || !NOCONFLICTG(storage))
+    return false;
+
+  const NME &baseEntry = nmeb.stg_base[base];
+  if (baseEntry.type != NT_VAR || zbasenme_of(nme) != base)
+    return false;
+
+  const SPTR root = baseEntry.sym;
+  if (!SptrValidRange(root) ||
+      (DTYPEG(root) && DTY(DTYPEG(root)) == TY_PTR) || POINTERG(root) ||
+      ALLOCATTRG(root))
+    return false;
+
+  return true;
+}
+
 /**
    \brief Fortran location set to "TBAA" translation
 
@@ -2707,7 +2735,8 @@ assumeWillAlias(int nme)
    the backend what may alias.
  */
 static LL_MDRef
-locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix)
+locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix,
+                    LL_Type *accessTy)
 {
   const int NAME_SZ = 32;
   char name[NAME_SZ];
@@ -2734,7 +2763,8 @@ locset_to_tbaa_info(LL_Module *module, LL_MDRef omniPtr, int ilix)
 
   if (!strncmp(SYMNAME(bsym), "reshap$r", 8))
     return LL_MDREF_ctor(0, 0);
-  if ((NME_SYM(nme) != bsym) && assumeWillAlias(nme))
+  if ((NME_SYM(nme) != bsym) && assumeWillAlias(nme) &&
+      !isDirectPointerComponentStorageAccess(nme, base, accessTy))
     return omniPtr;
 
 #if defined(REVMIDLNKG)
@@ -2808,7 +2838,7 @@ get_tbaa_metadata(LL_Module *module, int ilix, OPERAND *opnd, bool isVol)
   ty = ty->sub_types[0];
   assert(ty->data_type != LL_NOTYPE, "must be a type", 0, ERR_Fatal);
 
-  myPtr = locset_to_tbaa_info(module, omniPtr, ilix);
+  myPtr = locset_to_tbaa_info(module, omniPtr, ilix, ty);
 
   if (!myPtr)
     return myPtr;
