@@ -5520,6 +5520,11 @@ Enable auto initialization of stack memory to 64bit signaling NaNs.
 .XF "218:"
 reserved
 
+.XF "219:"
+Classic Flang LLVM bridge experimental optimizations
+.XB 0x01:
+Enable precise TBAA for direct pointer component storage accesses.
+
 .XF "220:"
 Enable tuning code for -Minline.
 .XF "221:"

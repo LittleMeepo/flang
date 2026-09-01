@@ -5,7 +5,8 @@
 ! REQUIRES: aarch64-registered-target
 ! REQUIRES: llvm-13
 
-! RUN: %flang -O3 -S -emit-llvm -target aarch64-linux-gnu -march=armv8-a+sve %s -o - | FileCheck %s
+! RUN: %flang -O3 -S -emit-llvm -target aarch64-linux-gnu -march=armv8-a+sve %s -o - | FileCheck %s --check-prefix=DISABLED
+! RUN: %flang -O3 -S -emit-llvm -target aarch64-linux-gnu -march=armv8-a+sve -Mx,219,0x1 %s -o - | FileCheck %s
 
 ! 两个正例与两个负例共同限定 pointer 成员地址槽优化的语义边界。
 module direct_pointer_component_storage_sve
@@ -82,6 +83,12 @@ contains
     end do
   end subroutine
 end module
+
+! 默认关闭时，两个正例都保留 e73d6aa5 之前的保守 gather 形状。
+! DISABLED-LABEL: define void @direct_pointer_component_storage_sve_kernel_
+! DISABLED: call <vscale x 2 x double> @llvm.masked.gather
+! DISABLED-LABEL: define void @direct_pointer_component_storage_sve_allocatable_component_kernel_
+! DISABLED: call <vscale x 2 x double> @llvm.masked.gather
 
 ! 正例既要消除 gather，也要保留地址槽精确、payload 保守的 TBAA 分界。
 ! CHECK-LABEL: define void @direct_pointer_component_storage_sve_kernel_

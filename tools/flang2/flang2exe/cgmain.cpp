@@ -105,6 +105,7 @@ static unsigned addressElementSize;
 #define ENABLE_CSE_OPT ((flg.opt >= 1) && !XBIT(183, 0x20) && !killCSE)
 #define ENABLE_BLK_OPT ((flg.opt >= 2) && XBIT(183, 0x400))
 #define ENABLE_ENHANCED_CSE_OPT (flg.opt >= 2 && !XBIT(183, 0x200000))
+#define XBIT_DIRECT_POINTER_COMPONENT_TBAA XBIT(219, 0x1)
 
 #ifdef TARGET_LLVM_ARM
 /* TO DO: to be revisited, for now we assume we always target NEON unit */
@@ -2710,10 +2711,12 @@ static bool
 isDirectPointerComponentStorageAccess(int nme, int base, LL_Type *accessTy)
 {
   /*
+   * 该优化是显式启用的实验功能；关闭时完整保留原有保守 TBAA 行为。
    * 实际读写值必须是 LL_PTR，因而不会放宽 real 等 payload 访问。
    * nme 和 base 还必须是 NME 表中的有效正索引；任一条件失败都保守返回。
    */
-  if (!accessTy || accessTy->data_type != LL_PTR || nme <= 0 ||
+  if (!XBIT_DIRECT_POINTER_COMPONENT_TBAA || !accessTy ||
+      accessTy->data_type != LL_PTR || nme <= 0 ||
       (unsigned)nme >= nmeb.stg_avail || base <= 0 ||
       (unsigned)base >= nmeb.stg_avail)
     return false;
